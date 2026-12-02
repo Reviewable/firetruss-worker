@@ -4,6 +4,18 @@ import assert from 'node:assert/strict';
 import './worker.test.setup.js';
 import Fireworker from './worker.js';
 
+test('Firebase Auth can create storage change events in the worker', () => {
+  const change = new self.StorageEvent('storage', {key: 'auth', oldValue: 'old', newValue: ''});
+  assert.ok(change instanceof Event);
+  assert.equal(change.type, 'storage');
+  assert.equal(change.key, 'auth');
+  assert.equal(change.oldValue, 'old');
+  assert.equal(change.newValue, '');
+
+  const removed = new self.StorageEvent('storage', {key: 'auth', oldValue: 'old'});
+  assert.equal(removed.newValue, null);
+});
+
 // Drives a `Fireworker` directly, with a stub port that records what it would post and a stub
 // Firebase auth whose token lookups the test releases by hand.  Every ordering guarantee here is
 // about the order the worker emits its messages in, so the recorded log is the assertion target.

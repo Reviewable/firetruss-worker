@@ -100,6 +100,17 @@
 
   self.localStorage = new LocalStorage();
 
+  // Firebase Auth polls localStorage in some browsers and constructs an event for each changed key.
+  if (typeof self.StorageEvent !== 'function') {
+    self.StorageEvent = class StorageEvent extends Event {
+      constructor(type, {key = null, oldValue = null, newValue = null, url = '', storageArea = null,
+        ...eventInit} = {}) {
+        super(type, eventInit);
+        Object.assign(this, {key, oldValue, newValue, url, storageArea});
+      }
+    };
+  }
+
 
   class Branch {
     constructor() {
