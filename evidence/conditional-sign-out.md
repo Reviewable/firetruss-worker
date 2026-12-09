@@ -24,6 +24,60 @@ With the released Firetruss and worker, the peer's delayed refusal signed out bo
 }
 ```
 
+## A queued sign-in owns its result
+
+The second tab queued its sign-in while the worker was waiting on the first tab's SDK call. The second tab refused the preceding identity and accepted the identity it requested. Both sign-ins used the same UID.
+
+Before this revision
+
+```json
+{
+  "sameUid": true,
+  "differentSignIns": true,
+  "firstTabOutcome": "accepted",
+  "queuedTabOutcome": "AUTH_REJECTED",
+  "queuedTabPublishedOwnSignIn": true
+}
+```
+
+With this revision
+
+```json
+{
+  "sameUid": true,
+  "differentSignIns": true,
+  "firstTabOutcome": "accepted",
+  "queuedTabOutcome": "accepted",
+  "queuedTabPublishedOwnSignIn": true
+}
+```
+
+## Refusing the current identity offline
+
+The certifying tab paused after receiving its candidate. The shared worker's clock advanced past token expiration and its network rejected token renewal. The tab then refused the identity. The probe counted SDK token reads and refresh requests during the refusal.
+
+Before this revision
+
+```json
+{
+  "refusal": "auth/network-request-failed",
+  "workerSignedIn": true,
+  "tokenReadsDuringRefusal": 1,
+  "refreshAttempts": 1
+}
+```
+
+With this revision
+
+```json
+{
+  "refusal": "AUTH_REJECTED",
+  "workerSignedIn": false,
+  "tokenReadsDuringRefusal": 0,
+  "refreshAttempts": 0
+}
+```
+
 With the companion Firetruss and worker changes, both tabs kept the replacement sign-in.
 
 ```json
