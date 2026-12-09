@@ -340,7 +340,7 @@ class Fireworker {
       .then(result => this._userToJsonInOrder(result.user));
   }
 
-  unauth({authRequestId} = {}) {
+  unauth({authRequestId}) {
     return this._queueAuthOperation(authRequestId, () => this._signOut());
   }
 
