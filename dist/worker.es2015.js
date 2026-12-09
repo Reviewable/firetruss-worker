@@ -2,6 +2,8 @@
 
 const fireworkers = [];
 const apps = {};
+// Ports for the same Firebase app share one session. Order its mutations across all of them.
+const authOperations = new WeakMap();
 // This version is filled in by the build, don't reformat the line.
 const VERSION = 'dev';
 
@@ -167,6 +169,7 @@ class Fireworker {
     this._cachedAuth = undefined;
     this._cachedDatabase = undefined;
     this._lastJsonUser = undefined;
+    this._authSerial = 0;
     // Serializes the results of the `userToJson` calls made for auth requests and auth change
     // callbacks.  `getIdTokenResult()` isn't guaranteed to settle in invocation order, so without
     // this a callback could be sent after the request it preceded, or two callbacks could be
@@ -326,16 +329,42 @@ class Fireworker {
   }
 
   authWithCustomToken({url, authToken}) {
-    return this._auth.signInWithCustomToken(authToken)
+    return this._queueAuthOperation(() => this._auth.signInWithCustomToken(authToken))
       .then(result => this._userToJsonInOrder(result.user));
   }
 
   authAnonymously({url}) {
-    return this._auth.signInAnonymously()
+    return this._queueAuthOperation(() => this._auth.signInAnonymously())
       .then(result => this._userToJsonInOrder(result.user));
   }
 
-  unauth({url}) {
+  unauth() {
+    return this._queueAuthOperation(() => this._signOut());
+  }
+
+  unauthIfCurrent({authSerial}) {
+    return this._queueAuthOperation(async () => {
+      const current = this._auth.currentUser;
+      if (!current || authSerial !== this._authSerial) return false;
+      // A newer Firebase state may already exist while its notification is still being converted
+      // for this port. Compare the actual session, including its normalized token claims.
+      const json = await userToJson(current);
+      if (authSerial !== this._authSerial || !areEqualValues(json, this._lastJsonUser) ||
+          this._auth.currentUser !== current) return false;
+      await this._signOut();
+      return true;
+    });
+  }
+
+  _queueAuthOperation(run) {
+    const auth = this._auth;
+    const previous = authOperations.get(auth) || Promise.resolve();
+    const result = previous.then(run);
+    authOperations.set(auth, result.catch(() => undefined));
+    return result;
+  }
+
+  _signOut() {
     return this._auth.signOut().catch(e => {
       // We can ignore the error if the user is signed out anyway, but make sure to notify all
       // authCallbacks otherwise we end up in a bogus state!
@@ -367,7 +396,7 @@ class Fireworker {
     this._userToJsonInOrder(user).then(jsonUser => {
       if (areEqualValues(this._lastJsonUser, jsonUser)) return;
       this._lastJsonUser = jsonUser;
-      this._send({msg: 'callback', id: callbackId, args: [jsonUser]});
+      this._send({msg: 'callback', id: callbackId, args: [jsonUser, ++this._authSerial]});
     });
   }
 

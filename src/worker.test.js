@@ -181,6 +181,60 @@ test('a lookup that fails early is not reported as unhandled', async () => {
   }
 });
 
+test('conditional sign-out checks the current session across ports for the same uid', async () => {
+  const makeUser = signInId => ({
+    uid: 'same', toJSON: () => ({uid: 'same'}),
+    getIdTokenResult: async () => ({claims: {signInId}})
+  });
+  const first = makeUser('first'), second = makeUser('second');
+  let release, started;
+  const entered = new Promise(resolve => {started = resolve;});
+  const auth = {
+    currentUser: first,
+    signInWithCustomToken: async () => {
+      started();
+      await new Promise(resolve => {release = resolve;});
+      auth.currentUser = second;
+      return {user: second};
+    },
+    signOut: async () => {auth.currentUser = null;}
+  };
+  const messages = [];
+  const reader = new Fireworker({postMessage: batch => {messages.push(...batch);}});
+  const writer = new Fireworker({});
+  reader._cachedAuth = writer._cachedAuth = auth;
+  reader._onAuthCallback(1, first);
+  await drain();
+  const firstSerial = messages[0].args[1];
+  const replacement = writer.authWithCustomToken({authToken: 'replacement'});
+  await entered;
+  const stale = reader.unauthIfCurrent({authSerial: firstSerial});
+  release();
+  await replacement;
+  assert.equal(await stale, false);
+  assert.equal(auth.currentUser, second);
+  reader._onAuthCallback(1, second);
+  await drain();
+  assert.equal(await reader.unauthIfCurrent({authSerial: firstSerial}), false);
+  assert.equal(await reader.unauthIfCurrent({authSerial: messages[1].args[1]}), true);
+  assert.equal(auth.currentUser, null);
+});
+
+test('a failed sign-in does not block a later sign-out on another port', async () => {
+  const auth = {
+    signInAnonymously: async () => {throw new Error('Offline');},
+    signOut: async () => {auth.currentUser = null;},
+    currentUser: {uid: 'previous'}
+  };
+  const first = new Fireworker({}), second = new Fireworker({});
+  first._cachedAuth = second._cachedAuth = auth;
+  const failed = first.authAnonymously({});
+  const signedOut = second.unauth({});
+  await assert.rejects(failed, /Offline/);
+  await signedOut;
+  assert.equal(auth.currentUser, null);
+});
+
 // The client serializes its auth calls on the responses it gets back, so a logout response that
 // overtakes an earlier auth change makes it republish a stale user after the logout completed.
 test('a logout response waits for the auth changes that preceded it', async () => {
