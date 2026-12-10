@@ -2,6 +2,8 @@
 
 const fireworkers = [];
 const apps = {};
+// Ports for the same Firebase app share one session. Order its mutations across all of them.
+const authOperations = new WeakMap();
 // This version is filled in by the build, don't reformat the line.
 const VERSION = 'dev';
 
@@ -167,6 +169,8 @@ class Fireworker {
     this._cachedAuth = undefined;
     this._cachedDatabase = undefined;
     this._lastJsonUser = undefined;
+    this._lastFirebaseUser = undefined;
+    this._authSerial = 0;
     // Serializes the results of the `userToJson` calls made for auth requests and auth change
     // callbacks.  `getIdTokenResult()` isn't guaranteed to settle in invocation order, so without
     // this a callback could be sent after the request it preceded, or two callbacks could be
@@ -325,17 +329,48 @@ class Fireworker {
     }
   }
 
-  authWithCustomToken({url, authToken}) {
-    return this._auth.signInWithCustomToken(authToken)
+  authWithCustomToken({url, authToken, authRequestId}) {
+    return this._queueAuthOperation(authRequestId, () =>
+      this._auth.signInWithCustomToken(authToken))
       .then(result => this._userToJsonInOrder(result.user));
   }
 
-  authAnonymously({url}) {
-    return this._auth.signInAnonymously()
+  authAnonymously({url, authRequestId}) {
+    return this._queueAuthOperation(authRequestId, () => this._auth.signInAnonymously())
       .then(result => this._userToJsonInOrder(result.user));
   }
 
-  unauth({url}) {
+  unauth({authRequestId}) {
+    return this._queueAuthOperation(authRequestId, () => this._signOut());
+  }
+
+  unauthIfCurrent({authSerial}) {
+    return this._queueAuthOperation(undefined, async () => {
+      const current = this._auth.currentUser;
+      if (!current) return 'already-signed-out';
+      if (authSerial !== this._authSerial || current !== this._lastFirebaseUser ||
+          !matchesCachedUser(current, this._lastJsonUser)) return 'superseded';
+      await this._signOut();
+      return 'signed-out';
+    });
+  }
+
+  _queueAuthOperation(authRequestId, run) {
+    const auth = this._auth;
+    const previous = authOperations.get(auth) || Promise.resolve();
+    const result = previous.then(async () => {
+      this._authRequestId = authRequestId;
+      try {
+        return await run();
+      } finally {
+        this._authRequestId = undefined;
+      }
+    });
+    authOperations.set(auth, result.catch(() => undefined));
+    return result;
+  }
+
+  _signOut() {
     return this._auth.signOut().catch(e => {
       // We can ignore the error if the user is signed out anyway, but make sure to notify all
       // authCallbacks otherwise we end up in a bogus state!
@@ -364,10 +399,16 @@ class Fireworker {
   }
 
   _onAuthCallback(callbackId, user) {
+    // Firebase notifies every port. Only the initiating port owns the request, and conversion
+    // may finish after its SDK operation has returned or another port has started one.
+    const authRequestId = this._authRequestId;
     this._userToJsonInOrder(user).then(jsonUser => {
-      if (areEqualValues(this._lastJsonUser, jsonUser)) return;
+      if (user === this._lastFirebaseUser && areEqualValues(this._lastJsonUser, jsonUser)) return;
+      this._lastFirebaseUser = user;
       this._lastJsonUser = jsonUser;
-      this._send({msg: 'callback', id: callbackId, args: [jsonUser]});
+      this._send({
+        msg: 'callback', id: callbackId, args: [jsonUser, ++this._authSerial, authRequestId]
+      });
     });
   }
 
@@ -658,13 +699,31 @@ function normalizeFirebaseValue(value) {
 function userToJson(user) {
   if (!user) return Promise.resolve(user);
   const json = user.toJSON();
+  return user.getIdTokenResult().then(result => withClaims(json, result.claims));
+}
+
+function withClaims(json, claims) {
   delete json.stsTokenManager;
-  return user.getIdTokenResult().then(result => {
-    delete result.claims.exp;
-    delete result.claims.iat;
-    json.claims = result.claims;
-    return json;
-  });
+  delete claims.exp;
+  delete claims.iat;
+  json.claims = claims;
+  return json;
+}
+
+// Firebase can update the same User object in place from persistence before notifying this port.
+// Read the already-issued JWT locally. getIdTokenResult() would try to renew an expired token,
+// preventing an offline sign-out. Ordinary refreshes may change exp and iat on the same session.
+function matchesCachedUser(user, reported) {
+  const json = user.toJSON();
+  const token = json.stsTokenManager && json.stsTokenManager.accessToken;
+  if (!token) return false;
+  try {
+    const binary = atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'));
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    return areEqualValues(withClaims(json, JSON.parse(new TextDecoder().decode(bytes))), reported);
+  } catch {
+    return false;
+  }
 }
 
 
