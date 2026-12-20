@@ -1,8 +1,130 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {MessageChannel} from 'node:worker_threads';
 
 import './worker.test.setup.js';
 import Fireworker from './worker.js';
+
+// A recording stub would accept a batch that postMessage can't actually deliver.
+function createMessageWorker(t) {
+  const {port1, port2} = new MessageChannel();
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  return {
+    worker: new Fireworker(port1),
+    async receive() {
+      const [batch] = await once(port2, 'message', {signal: AbortSignal.timeout(2000)});
+      return batch;
+    }
+  };
+}
+
+test('a rejection keeps cloneable details without breaking the rest of the batch', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const error = Object.assign(new TypeError('failed'), {
+    code: 'FAILED', retry: false, attempts: 0, params: {msg: 'wrong'},
+    bad: {nested: {fn() {return 1;}}}
+  });
+  Object.defineProperty(error, 'broken', {get() {throw new Error('unreadable');}});
+  Object.defineProperty(error, '__proto__', {value: {unsafe: true}});
+  const details = {paths: ['a', null], nested: {ok: true}};
+  details.self = details;
+  Object.defineProperty(error, 'details', {value: details});
+  worker._createRef = () => ({set: () => Promise.reject(error)});
+  worker._receiveMessage({msg: 'set', id: 1});
+  worker._receiveMessage({msg: 'ping', id: 2});
+
+  const [rejection, pong] = await receive();
+  assert.equal(rejection.msg, 'reject');
+  assert.equal(rejection.id, 1);
+  assert.deepEqual(rejection.error, {
+    name: 'TypeError', message: 'failed', stack: error.stack,
+    code: 'FAILED', retry: false, attempts: 0, details
+  });
+  assert.equal(pong.msg, 'resolve');
+  assert.equal(pong.id, 2);
+});
+
+test('an unreadable error name or message still lets the cancellation through', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const error = {
+    get name() {throw new Error('unreadable');},
+    message: {fn: () => true},
+    code: 'CANCELLED'
+  };
+  worker._onCancelCallback('cb', error);
+  const [callback] = await receive();
+  assert.deepEqual(callback.args[0], {name: 'Error', message: '', code: 'CANCELLED'});
+});
+
+test('listener cancellation snapshots details before the queue flushes', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const error = Object.assign(new Error('cancelled'), {extra: {path: '/a'}, value: null});
+  worker._onCancelCallback('cb', error);
+  error.extra.fn = () => true;
+
+  const [callback] = await receive();
+  assert.equal(callback.msg, 'callback');
+  assert.equal(callback.id, 'cb');
+  assert.deepEqual(callback.args[0].extra, {path: '/a'});
+  assert.equal(callback.args[0].value, null);
+});
+
+test('Firebase Auth credentials stay out of error details', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const customData = {appName: 'test', _tokenResponse: {}, _serverResponse: {}};
+  const error = Object.assign(new Error('sign-in failed'), {credential: {}, customData});
+  worker._cachedAuth = {signInAnonymously: () => Promise.reject(error)};
+  worker._receiveMessage({msg: 'authAnonymously', id: 1});
+
+  const [rejection] = await receive();
+  assert.equal(rejection.msg, 'reject');
+  assert.equal(rejection.error.credential, undefined);
+  assert.deepEqual(rejection.error.customData, {appName: 'test'});
+  assert.deepEqual(customData, {appName: 'test', _tokenResponse: {}, _serverResponse: {}});
+});
+
+test('denied transactions report the complete proposed value for sets and updates', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const url = 'https://example.firebaseio.com/summary';
+  const oldValue = {html: 'old', version: 42};
+  worker._createRef = () => ({
+    async transaction(update) {
+      update({...oldValue});
+      throw new Error('permission_denied');
+    }
+  });
+  const replacement = {html: 'new', version: 43};
+  for (const [relativeUpdates, expected] of [
+    [{'': replacement}, replacement],
+    [{html: 'new'}, {html: 'new', version: 42}]
+  ]) {
+    worker._receiveMessage({msg: 'transaction', id: 1, url, oldValue, relativeUpdates});
+    const [rejection] = await receive();
+    assert.equal(rejection.msg, 'reject');
+    assert.deepEqual(rejection.error.committedValue, expected);
+  }
+});
+
+test('transaction recovery sends the snapshot value without the SDK snapshot', async t => {
+  const {worker, receive} = createMessageWorker(t);
+  const url = 'https://example.firebaseio.com/summary';
+  for (const reason of ['set', 'disconnect']) {
+    worker._createRef = () => ({
+      transaction: () => Promise.reject(new Error(reason)),
+      once: async () => ({val: () => ({version: 43})})
+    });
+    worker._receiveMessage({msg: 'transaction', id: 1, url, writeSerial: 7});
+    const [response] = await receive();
+    assert.equal(response.msg, 'resolve');
+    assert.deepEqual(response.result, {
+      committed: false, snapshots: [{path: '/summary', value: {version: 43}, writeSerial: 7}]
+    });
+  }
+});
 
 test('Firebase Auth can create storage change events in the worker', () => {
   const change = new self.StorageEvent('storage', {key: 'auth', oldValue: 'old', newValue: ''});
