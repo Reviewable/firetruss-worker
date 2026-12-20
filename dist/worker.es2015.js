@@ -667,12 +667,35 @@ Fireworker._databaseWrapperCallback = undefined;
 Fireworker._staticConfigError = undefined;
 
 function errorToJson(error) {
-  const json = {name: error.name, message: error.message};
-  const propertyNames = Object.getOwnPropertyNames(error);
-  for (const propertyName of propertyNames) {
-    const type = typeof error[propertyName];
-    if (type === 'string' || type === 'number' || type === 'boolean') {
-      json[propertyName] = error[propertyName];
+  const json = {name: 'Error', message: ''};
+  // Both fields can be inherited. Read them under the same guard as any other getter.
+  const names = new Set(['name', 'message']);
+  try {
+    for (const name of Object.getOwnPropertyNames(error)) names.add(name);
+  } catch {
+    // A rejection can be null or a proxy that refuses enumeration.
+  }
+  for (const name of names) {
+    // The bridge copies properties by assignment. Leave its request params and prototype alone.
+    if (name === 'params' || name === '__proto__') continue;
+    // Firebase Auth exposes credentials directly and in the raw responses in customData.
+    if (name === 'credential') continue;
+    try {
+      const value = error[name];
+      if ((name === 'name' || name === 'message') && typeof value !== 'string') continue;
+      if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
+        json[name] = value;
+      } else if (typeof value === 'object') {
+        // Keep the clone so a later mutation can't break the entire postMessage batch.
+        const copy = structuredClone(value);
+        if (name === 'customData') {
+          delete copy._tokenResponse;
+          delete copy._serverResponse;
+        }
+        json[name] = copy;
+      }
+    } catch {
+      // Skip just the property whose getter or structured clone failed.
     }
   }
   return json;
